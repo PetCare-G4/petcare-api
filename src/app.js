@@ -8,6 +8,9 @@ const vaccineRoutes = require("./routes/vaccineRoutes");
 const medicationRoutes = require("./routes/medicationRoutes");
 const medicationItemRoutes = require("./routes/medicationItemRoutes");
 const eventRoutes = require("./routes/eventRoutes");
+const dashboardRoutes = require("./routes/dashboardRoutes");
+const documentRoutes = require("./routes/documentRoutes");
+const articleRoutes = require("./routes/articleRoutes");
 
 const app = express();
 
@@ -26,15 +29,24 @@ app.use("/api/pets", petRoutes);
 
 app.use("/api/weights", weightRoutes);
 
-// CU-27 y CU-28: Rutas de vacunas
+// Rutas de vacunas
 app.use("/api/vaccines", vaccineRoutes);
 
-// CU-29: Rutas de medicamentos
+// Rutas de medicamentos
 app.use("/api/pets", medicationRoutes);
 app.use("/api/medications", medicationItemRoutes);
 
-// CU-30: Rutas de eventos
+// Rutas de eventos
 app.use("/api/events", eventRoutes);
+
+// Rutas de panel principal
+app.use("/api/dashboard", dashboardRoutes);
+
+// Rutas de documentos
+app.use("/api", documentRoutes);
+
+// Rutas de artículos
+app.use("/api", articleRoutes);
 
 const PORT = process.env.PORT || 3000;
 

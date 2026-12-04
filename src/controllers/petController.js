@@ -1,22 +1,32 @@
 const pool = require("../config/database");
+const fs = require("fs");
+const path = require("path");
 
 // CU-11: Registrar una mascota
 const createPet = async (req, res) => {
   try {
-    const { owner_user_id, name, gender, species, breed, birthdate } = req.body;
+    const owner_user_id = req.user.user_id;
 
-    if (!owner_user_id || !name || !species || !birthdate) {
+    const { name, gender, species, breed, birthdate, profile_photo_path } =
+      req.body;
+
+    if (!name || !species || !birthdate) {
       return res.status(400).json({
-        message:
-          "El propietario, nombre, especie y fecha de nacimiento son obligatorios.",
+        message: "El nombre, especie y fecha de nacimiento son obligatorios.",
       });
     }
 
     const query = `
       INSERT INTO pets (
-        owner_user_id, name, gender, species, breed, birthdate
+        owner_user_id,
+        name,
+        gender,
+        species,
+        breed,
+        birthdate,
+        profile_photo_path
       )
-      VALUES ($1, $2, $3, $4, $5, $6)
+      VALUES ($1, $2, $3, $4, $5, $6, $7)
       RETURNING *;
     `;
 
@@ -27,6 +37,7 @@ const createPet = async (req, res) => {
       species,
       breed || null,
       birthdate,
+      profile_photo_path || null,
     ];
 
     const result = await pool.query(query, values);
@@ -37,6 +48,7 @@ const createPet = async (req, res) => {
     });
   } catch (error) {
     console.error("Error al registrar mascota:", error);
+
     return res.status(500).json({
       message: "Error interno al registrar la mascota.",
     });
@@ -46,13 +58,7 @@ const createPet = async (req, res) => {
 // CU-09: Consultar mascotas
 const getPets = async (req, res) => {
   try {
-    const { owner_user_id } = req.query;
-
-    if (!owner_user_id || !/^\d+$/.test(owner_user_id)) {
-      return res.status(400).json({
-        message: "Debes proporcionar un ID de propietario válido.",
-      });
-    }
+    const owner_user_id = req.user.user_id;
 
     const result = await pool.query(
       `SELECT * FROM pets
@@ -78,6 +84,7 @@ const getPets = async (req, res) => {
 const getPetById = async (req, res) => {
   try {
     const { pet_id } = req.params;
+    const owner_user_id = req.user.user_id;
 
     if (!/^\d+$/.test(pet_id)) {
       return res.status(400).json({
@@ -85,9 +92,11 @@ const getPetById = async (req, res) => {
       });
     }
 
-    const result = await pool.query("SELECT * FROM pets WHERE id = $1;", [
-      pet_id,
-    ]);
+    const result = await pool.query(
+      `SELECT * FROM pets
+       WHERE id = $1 AND owner_user_id = $2;`,
+      [pet_id, owner_user_id],
+    );
 
     if (result.rowCount === 0) {
       return res.status(404).json({
@@ -111,7 +120,10 @@ const getPetById = async (req, res) => {
 const updatePet = async (req, res) => {
   try {
     const { pet_id } = req.params;
-    const { name, gender, species, breed, birthdate } = req.body;
+    const owner_user_id = req.user.user_id;
+
+    const { name, gender, species, breed, birthdate, profile_photo_path } =
+      req.body;
 
     if (!/^\d+$/.test(pet_id)) {
       return res.status(400).json({
@@ -126,6 +138,12 @@ const updatePet = async (req, res) => {
       });
     }
 
+    // Determinar si se recibió una instrucción para actualizar la fotografía
+    const updatePhoto = Object.prototype.hasOwnProperty.call(
+      req.body,
+      "profile_photo_path",
+    );
+
     const query = `
       UPDATE pets
       SET name = $1,
@@ -133,8 +151,12 @@ const updatePet = async (req, res) => {
           species = $3,
           breed = $4,
           birthdate = $5,
+          profile_photo_path = CASE
+            WHEN $6 THEN $7
+            ELSE profile_photo_path
+          END,
           updated_at = CURRENT_TIMESTAMP
-      WHERE id = $6
+      WHERE id = $8 AND owner_user_id = $9
       RETURNING *;
     `;
 
@@ -144,7 +166,10 @@ const updatePet = async (req, res) => {
       species,
       breed || null,
       birthdate,
+      updatePhoto,
+      profile_photo_path || null,
       pet_id,
+      owner_user_id,
     ];
 
     const result = await pool.query(query, values);
@@ -161,6 +186,7 @@ const updatePet = async (req, res) => {
     });
   } catch (error) {
     console.error("Error al actualizar la mascota:", error);
+
     return res.status(500).json({
       message: "Error interno al actualizar la mascota.",
     });
@@ -171,6 +197,7 @@ const updatePet = async (req, res) => {
 const deletePet = async (req, res) => {
   try {
     const { pet_id } = req.params;
+    const owner_user_id = req.user.user_id;
 
     if (!/^\d+$/.test(pet_id)) {
       return res.status(400).json({
@@ -179,8 +206,10 @@ const deletePet = async (req, res) => {
     }
 
     const result = await pool.query(
-      "DELETE FROM pets WHERE id = $1 RETURNING *;",
-      [pet_id],
+      `DELETE FROM pets
+       WHERE id = $1 AND owner_user_id = $2
+       RETURNING *;`,
+      [pet_id, owner_user_id],
     );
 
     if (result.rowCount === 0) {
@@ -189,14 +218,79 @@ const deletePet = async (req, res) => {
       });
     }
 
+    // Eliminar la fotografía del volumen persistente
+    const photoFilename = result.rows[0].profile_photo_path;
+
+    if (photoFilename && path.basename(photoFilename) === photoFilename) {
+      const photoPath = path.join("/app/profile_photos", photoFilename);
+
+      if (fs.existsSync(photoPath)) {
+        try {
+          fs.unlinkSync(photoPath);
+        } catch (fileError) {
+          console.error(
+            "No fue posible eliminar la fotografía de la mascota:",
+            fileError,
+          );
+        }
+      }
+    }
+
     return res.status(200).json({
       message: "Mascota eliminada correctamente.",
       pet: result.rows[0],
     });
   } catch (error) {
     console.error("Error al eliminar la mascota:", error);
+
     return res.status(500).json({
       message: "Error interno al eliminar la mascota.",
+    });
+  }
+};
+
+// CU-05: Eliminar todas las mascotas del usuario
+const deleteAllUserPets = async (req, res) => {
+  try {
+    const owner_user_id = req.user.user_id;
+
+    const result = await pool.query(
+      `DELETE FROM pets
+       WHERE owner_user_id = $1
+       RETURNING id, profile_photo_path;`,
+      [owner_user_id],
+    );
+
+    // Eliminar las fotografías asociadas a las mascotas
+    for (const pet of result.rows) {
+      const photoFilename = pet.profile_photo_path;
+
+      if (photoFilename && path.basename(photoFilename) === photoFilename) {
+        const photoPath = path.join("/app/profile_photos", photoFilename);
+
+        if (fs.existsSync(photoPath)) {
+          try {
+            fs.unlinkSync(photoPath);
+          } catch (fileError) {
+            console.error(
+              "No fue posible eliminar la fotografía de la mascota:",
+              fileError,
+            );
+          }
+        }
+      }
+    }
+
+    return res.status(200).json({
+      message:
+        "Mascotas y sus registros relacionados eliminados correctamente.",
+      total: result.rowCount,
+    });
+  } catch (error) {
+    console.error("Error al eliminar las mascotas del usuario:", error);
+
+    return res.status(500).json({
+      message: "Error interno al eliminar las mascotas del usuario.",
     });
   }
 };
@@ -205,6 +299,7 @@ const deletePet = async (req, res) => {
 const getWeightHistory = async (req, res) => {
   try {
     const { pet_id } = req.params;
+    const owner_user_id = req.user.user_id;
     const { period } = req.query;
 
     if (!/^\d+$/.test(pet_id)) {
@@ -213,7 +308,6 @@ const getWeightHistory = async (req, res) => {
       });
     }
 
-    // Validar el filtro solicitado
     const allowedPeriods = {
       week: "7 days",
       month: "30 days",
@@ -226,10 +320,10 @@ const getWeightHistory = async (req, res) => {
       });
     }
 
-    // Comprobar que la mascota existe
     const petResult = await pool.query(
-      "SELECT id, name FROM pets WHERE id = $1;",
-      [pet_id],
+      `SELECT id, name FROM pets
+       WHERE id = $1 AND owner_user_id = $2;`,
+      [pet_id, owner_user_id],
     );
 
     if (petResult.rowCount === 0) {
@@ -238,7 +332,6 @@ const getWeightHistory = async (req, res) => {
       });
     }
 
-    // Construir consulta según el período seleccionado
     let query = `
       SELECT * FROM weight_records
       WHERE pet_id = $1
@@ -252,9 +345,7 @@ const getWeightHistory = async (req, res) => {
       `;
     }
 
-    query += `
-      ORDER BY recorded_at DESC, id DESC;
-    `;
+    query += ` ORDER BY recorded_at DESC, id DESC;`;
 
     const result = await pool.query(query, params);
 
@@ -267,7 +358,6 @@ const getWeightHistory = async (req, res) => {
     });
   } catch (error) {
     console.error("Error al consultar el historial de peso:", error);
-
     return res.status(500).json({
       message: "Error interno al consultar el historial de peso.",
     });
@@ -279,7 +369,6 @@ const createWeightRecord = async (req, res) => {
   try {
     const { pet_id } = req.params;
     const { weight_kg, recorded_at, notes } = req.body;
-    console.log("Datos recibidos para registrar peso:", req.body);
 
     if (!/^\d+$/.test(pet_id)) {
       return res.status(400).json({
@@ -306,8 +395,9 @@ const createWeightRecord = async (req, res) => {
     }
 
     const petResult = await pool.query(
-      "SELECT id, name FROM pets WHERE id = $1;",
-      [pet_id],
+      `SELECT id, name FROM pets
+       WHERE id = $1 AND owner_user_id = $2;`,
+      [pet_id, req.user.user_id],
     );
 
     if (petResult.rowCount === 0) {
@@ -382,6 +472,11 @@ const updateWeightRecord = async (req, res) => {
           recorded_at = COALESCE($2, recorded_at),
           notes = COALESCE($3, notes)
       WHERE id = $4
+        AND EXISTS (
+          SELECT 1 FROM pets p
+          WHERE p.id = weight_records.pet_id
+            AND p.owner_user_id = $5
+        )
       RETURNING *;
     `;
 
@@ -390,6 +485,7 @@ const updateWeightRecord = async (req, res) => {
       recorded_at || null,
       notes === undefined ? null : notes,
       weight_id,
+      req.user.user_id,
     ];
 
     const result = await pool.query(query, values);
@@ -426,8 +522,13 @@ const deleteWeightRecord = async (req, res) => {
     const result = await pool.query(
       `DELETE FROM weight_records
        WHERE id = $1
+         AND EXISTS (
+           SELECT 1 FROM pets p
+           WHERE p.id = weight_records.pet_id
+             AND p.owner_user_id = $2
+         )
        RETURNING *;`,
-      [weight_id],
+      [weight_id, req.user.user_id],
     );
 
     if (result.rowCount === 0) {
@@ -460,8 +561,11 @@ const getVaccines = async (req, res) => {
     }
 
     const petResult = await pool.query(
-      "SELECT id, name FROM pets WHERE id = $1;",
-      [pet_id],
+      `SELECT id, name FROM pets
+
+       WHERE id = $1 AND owner_user_id = $2;`,
+
+      [pet_id, req.user.user_id],
     );
 
     if (petResult.rowCount === 0) {
@@ -472,19 +576,26 @@ const getVaccines = async (req, res) => {
 
     const result = await pool.query(
       `SELECT * FROM vaccines
+
        WHERE pet_id = $1
+
        ORDER BY application_date DESC, id DESC;`,
+
       [pet_id],
     );
 
     return res.status(200).json({
       message: "Vacunas consultadas correctamente.",
+
       pet: petResult.rows[0],
+
       total: result.rowCount,
+
       vaccines: result.rows,
     });
   } catch (error) {
     console.error("Error al consultar las vacunas:", error);
+
     return res.status(500).json({
       message: "Error interno al consultar las vacunas.",
     });
@@ -495,11 +606,16 @@ const getVaccines = async (req, res) => {
 const createVaccine = async (req, res) => {
   try {
     const { pet_id } = req.params;
+
     const {
       vaccine_name,
+
       application_date,
+
       next_due_date,
+
       veterinarian,
+
       notes,
     } = req.body;
 
@@ -528,8 +644,11 @@ const createVaccine = async (req, res) => {
     }
 
     const petResult = await pool.query(
-      "SELECT id, name FROM pets WHERE id = $1;",
-      [pet_id],
+      `SELECT id, name FROM pets
+
+       WHERE id = $1 AND owner_user_id = $2;`,
+
+      [pet_id, req.user.user_id],
     );
 
     if (petResult.rowCount === 0) {
@@ -540,28 +659,42 @@ const createVaccine = async (req, res) => {
 
     const result = await pool.query(
       `INSERT INTO vaccines (
-         pet_id, vaccine_name, application_date, next_due_date,
-         veterinarian, notes
-       )
-       VALUES ($1, $2, $3, $4, $5, $6)
-       RETURNING *;`,
+
+        pet_id, vaccine_name, application_date, next_due_date,
+
+        veterinarian, notes
+
+      )
+
+      VALUES ($1, $2, $3, $4, $5, $6)
+
+      RETURNING *;`,
+
       [
         pet_id,
+
         vaccine_name.trim(),
+
         application_date,
+
         next_due_date || null,
+
         veterinarian || null,
+
         notes || null,
       ],
     );
 
     return res.status(201).json({
       message: "Vacuna registrada correctamente.",
+
       pet: petResult.rows[0],
+
       vaccine: result.rows[0],
     });
   } catch (error) {
     console.error("Error al registrar la vacuna:", error);
+
     return res.status(500).json({
       message: "Error interno al registrar la vacuna.",
     });
@@ -572,11 +705,16 @@ const createVaccine = async (req, res) => {
 const updateVaccine = async (req, res) => {
   try {
     const { vaccine_id } = req.params;
+
     const {
       vaccine_name,
+
       application_date,
+
       next_due_date,
+
       veterinarian,
+
       notes,
     } = req.body;
 
@@ -606,20 +744,45 @@ const updateVaccine = async (req, res) => {
 
     const result = await pool.query(
       `UPDATE vaccines
+
        SET vaccine_name = $1,
+
            application_date = $2,
+
            next_due_date = $3,
+
            veterinarian = $4,
+
            notes = $5
+
        WHERE id = $6
+
+         AND EXISTS (
+
+           SELECT 1 FROM pets p
+
+           WHERE p.id = vaccines.pet_id
+
+             AND p.owner_user_id = $7
+
+         )
+
        RETURNING *;`,
+
       [
         vaccine_name.trim(),
+
         application_date,
+
         next_due_date || null,
+
         veterinarian || null,
+
         notes || null,
+
         vaccine_id,
+
+        req.user.user_id,
       ],
     );
 
@@ -631,10 +794,12 @@ const updateVaccine = async (req, res) => {
 
     return res.status(200).json({
       message: "Vacuna actualizada correctamente.",
+
       vaccine: result.rows[0],
     });
   } catch (error) {
     console.error("Error al actualizar la vacuna:", error);
+
     return res.status(500).json({
       message: "Error interno al actualizar la vacuna.",
     });
@@ -642,6 +807,7 @@ const updateVaccine = async (req, res) => {
 };
 
 // CU-28: Eliminar una vacuna
+
 const deleteVaccine = async (req, res) => {
   try {
     const { vaccine_id } = req.params;
@@ -654,9 +820,22 @@ const deleteVaccine = async (req, res) => {
 
     const result = await pool.query(
       `DELETE FROM vaccines
+
        WHERE id = $1
+
+         AND EXISTS (
+
+           SELECT 1 FROM pets p
+
+           WHERE p.id = vaccines.pet_id
+
+             AND p.owner_user_id = $2
+
+         )
+
        RETURNING *;`,
-      [vaccine_id],
+
+      [vaccine_id, req.user.user_id],
     );
 
     if (result.rowCount === 0) {
@@ -667,6 +846,7 @@ const deleteVaccine = async (req, res) => {
 
     return res.status(200).json({
       message: "Vacuna eliminada correctamente.",
+
       vaccine: result.rows[0],
     });
   } catch (error) {
@@ -689,10 +869,10 @@ const getMedications = async (req, res) => {
       });
     }
 
-    // Comprobar que la mascota existe
     const petResult = await pool.query(
-      "SELECT id, name FROM pets WHERE id = $1;",
-      [pet_id],
+      `SELECT id, name FROM pets
+       WHERE id = $1 AND owner_user_id = $2;`,
+      [pet_id, req.user.user_id],
     );
 
     if (petResult.rowCount === 0) {
@@ -701,7 +881,6 @@ const getMedications = async (req, res) => {
       });
     }
 
-    // Consultar los medicamentos asociados a la mascota
     const result = await pool.query(
       `SELECT * FROM medications
        WHERE pet_id = $1
@@ -717,7 +896,6 @@ const getMedications = async (req, res) => {
     });
   } catch (error) {
     console.error("Error al consultar los medicamentos:", error);
-
     return res.status(500).json({
       message: "Error interno al consultar los medicamentos.",
     });
@@ -739,14 +917,12 @@ const createMedication = async (req, res) => {
       notes,
     } = req.body;
 
-    // Validar el ID de la mascota
     if (!/^\d+$/.test(pet_id)) {
       return res.status(400).json({
         message: "El ID de la mascota no es válido.",
       });
     }
 
-    // Validar los campos obligatorios
     if (
       !medication_name ||
       !medication_name.trim() ||
@@ -762,7 +938,6 @@ const createMedication = async (req, res) => {
       });
     }
 
-    // Validar el formato de las fechas
     const datePattern = /^\d{4}-\d{2}-\d{2}$/;
 
     if (
@@ -774,10 +949,10 @@ const createMedication = async (req, res) => {
       });
     }
 
-    // Comprobar que la mascota existe
     const petResult = await pool.query(
-      "SELECT id, name FROM pets WHERE id = $1;",
-      [pet_id],
+      `SELECT id, name FROM pets
+       WHERE id = $1 AND owner_user_id = $2;`,
+      [pet_id, req.user.user_id],
     );
 
     if (petResult.rowCount === 0) {
@@ -786,20 +961,13 @@ const createMedication = async (req, res) => {
       });
     }
 
-    // Registrar el medicamento
     const result = await pool.query(
       `INSERT INTO medications (
-         pet_id,
-         medication_name,
-         dosage,
-         frequency,
-         start_date,
-         end_date,
-         veterinarian,
-         notes
-       )
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-       RETURNING *;`,
+        pet_id, medication_name, dosage, frequency,
+        start_date, end_date, veterinarian, notes
+      )
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+      RETURNING *;`,
       [
         pet_id,
         medication_name.trim(),
@@ -819,7 +987,6 @@ const createMedication = async (req, res) => {
     });
   } catch (error) {
     console.error("Error al registrar el medicamento:", error);
-
     return res.status(500).json({
       message: "Error interno al registrar el medicamento.",
     });
@@ -841,14 +1008,12 @@ const updateMedication = async (req, res) => {
       notes,
     } = req.body;
 
-    // Validar el ID del medicamento
     if (!/^\d+$/.test(medication_id)) {
       return res.status(400).json({
         message: "El ID del medicamento no es válido.",
       });
     }
 
-    // Validar los campos obligatorios
     if (
       !medication_name ||
       !medication_name.trim() ||
@@ -864,7 +1029,6 @@ const updateMedication = async (req, res) => {
       });
     }
 
-    // Validar el formato de las fechas
     const datePattern = /^\d{4}-\d{2}-\d{2}$/;
 
     if (
@@ -876,7 +1040,6 @@ const updateMedication = async (req, res) => {
       });
     }
 
-    // Actualizar el medicamento
     const result = await pool.query(
       `UPDATE medications
        SET medication_name = $1,
@@ -887,6 +1050,11 @@ const updateMedication = async (req, res) => {
            veterinarian = $6,
            notes = $7
        WHERE id = $8
+         AND EXISTS (
+           SELECT 1 FROM pets p
+           WHERE p.id = medications.pet_id
+             AND p.owner_user_id = $9
+         )
        RETURNING *;`,
       [
         medication_name.trim(),
@@ -897,6 +1065,7 @@ const updateMedication = async (req, res) => {
         veterinarian || null,
         notes || null,
         medication_id,
+        req.user.user_id,
       ],
     );
 
@@ -912,7 +1081,6 @@ const updateMedication = async (req, res) => {
     });
   } catch (error) {
     console.error("Error al actualizar el medicamento:", error);
-
     return res.status(500).json({
       message: "Error interno al actualizar el medicamento.",
     });
@@ -924,22 +1092,24 @@ const deleteMedication = async (req, res) => {
   try {
     const { medication_id } = req.params;
 
-    // Validar el ID del medicamento
     if (!/^\d+$/.test(medication_id)) {
       return res.status(400).json({
         message: "El ID del medicamento no es válido.",
       });
     }
 
-    // Eliminar el medicamento de PostgreSQL
     const result = await pool.query(
       `DELETE FROM medications
        WHERE id = $1
+         AND EXISTS (
+           SELECT 1 FROM pets p
+           WHERE p.id = medications.pet_id
+             AND p.owner_user_id = $2
+         )
        RETURNING *;`,
-      [medication_id],
+      [medication_id, req.user.user_id],
     );
 
-    // Verificar si el medicamento existe
     if (result.rowCount === 0) {
       return res.status(404).json({
         message: "No se encontró el medicamento que deseas eliminar.",
@@ -952,7 +1122,6 @@ const deleteMedication = async (req, res) => {
     });
   } catch (error) {
     console.error("Error al eliminar el medicamento:", error);
-
     return res.status(500).json({
       message: "Error interno al eliminar el medicamento.",
     });
@@ -963,6 +1132,7 @@ const deleteMedication = async (req, res) => {
 const getEvents = async (req, res) => {
   try {
     const { pet_id } = req.query;
+    const owner_user_id = req.user.user_id;
 
     let query = `
       SELECT
@@ -975,9 +1145,10 @@ const getEvents = async (req, res) => {
       FROM events e
       INNER JOIN pets p ON e.pet_id = p.id
       LEFT JOIN event_recurrences er ON e.id = er.event_id
+      WHERE p.owner_user_id = $1
     `;
 
-    const values = [];
+    const values = [owner_user_id];
 
     if (pet_id) {
       if (!/^\d+$/.test(pet_id)) {
@@ -986,7 +1157,7 @@ const getEvents = async (req, res) => {
         });
       }
 
-      query += " WHERE e.pet_id = $1";
+      query += " AND e.pet_id = $2";
       values.push(pet_id);
     }
 
@@ -1001,7 +1172,6 @@ const getEvents = async (req, res) => {
     });
   } catch (error) {
     console.error("Error al consultar los eventos:", error);
-
     return res.status(500).json({
       message: "Error interno al consultar los eventos.",
     });
@@ -1014,14 +1184,12 @@ const createEvent = async (req, res) => {
     const { pet_id, title, description, event_type, event_date, event_time } =
       req.body;
 
-    // Validar el ID de la mascota
     if (!pet_id || !/^\d+$/.test(String(pet_id))) {
       return res.status(400).json({
         message: "El ID de la mascota no es válido.",
       });
     }
 
-    // Validar los campos obligatorios
     if (
       !title ||
       !title.trim() ||
@@ -1034,17 +1202,16 @@ const createEvent = async (req, res) => {
       });
     }
 
-    // Validar el formato de la fecha
     if (!/^\d{4}-\d{2}-\d{2}$/.test(event_date)) {
       return res.status(400).json({
         message: "La fecha debe tener el formato YYYY-MM-DD.",
       });
     }
 
-    // Comprobar que la mascota existe
     const petResult = await pool.query(
-      "SELECT id, name FROM pets WHERE id = $1;",
-      [pet_id],
+      `SELECT id, name FROM pets
+       WHERE id = $1 AND owner_user_id = $2;`,
+      [pet_id, req.user.user_id],
     );
 
     if (petResult.rowCount === 0) {
@@ -1053,7 +1220,6 @@ const createEvent = async (req, res) => {
       });
     }
 
-    // Registrar el evento
     const result = await pool.query(
       `INSERT INTO events (
         pet_id, title, description, event_type, event_date, event_time
@@ -1077,7 +1243,6 @@ const createEvent = async (req, res) => {
     });
   } catch (error) {
     console.error("Error al registrar el evento:", error);
-
     return res.status(500).json({
       message: "Error interno al registrar el evento.",
     });
@@ -1090,14 +1255,12 @@ const updateEvent = async (req, res) => {
     const { event_id } = req.params;
     const { title, description, event_type, event_date, event_time } = req.body;
 
-    // Validar el ID del evento
     if (!/^\d+$/.test(event_id)) {
       return res.status(400).json({
         message: "El ID del evento no es válido.",
       });
     }
 
-    // Validar los campos obligatorios
     if (
       !title ||
       !title.trim() ||
@@ -1110,14 +1273,12 @@ const updateEvent = async (req, res) => {
       });
     }
 
-    // Validar el formato de la fecha
     if (!/^\d{4}-\d{2}-\d{2}$/.test(event_date)) {
       return res.status(400).json({
         message: "La fecha debe tener el formato YYYY-MM-DD.",
       });
     }
 
-    // Actualizar el evento
     const result = await pool.query(
       `UPDATE events
        SET title = $1,
@@ -1127,6 +1288,11 @@ const updateEvent = async (req, res) => {
            event_time = $5,
            updated_at = CURRENT_TIMESTAMP
        WHERE id = $6
+         AND EXISTS (
+           SELECT 1 FROM pets p
+           WHERE p.id = events.pet_id
+             AND p.owner_user_id = $7
+         )
        RETURNING *;`,
       [
         title.trim(),
@@ -1135,6 +1301,7 @@ const updateEvent = async (req, res) => {
         event_date,
         event_time || null,
         event_id,
+        req.user.user_id,
       ],
     );
 
@@ -1150,7 +1317,6 @@ const updateEvent = async (req, res) => {
     });
   } catch (error) {
     console.error("Error al actualizar el evento:", error);
-
     return res.status(500).json({
       message: "Error interno al actualizar el evento.",
     });
@@ -1162,19 +1328,22 @@ const deleteEvent = async (req, res) => {
   try {
     const { event_id } = req.params;
 
-    // Validar el ID del evento
     if (!/^\d+$/.test(event_id)) {
       return res.status(400).json({
         message: "El ID del evento no es válido.",
       });
     }
 
-    // Eliminar el evento
     const result = await pool.query(
       `DELETE FROM events
        WHERE id = $1
+         AND EXISTS (
+           SELECT 1 FROM pets p
+           WHERE p.id = events.pet_id
+             AND p.owner_user_id = $2
+         )
        RETURNING *;`,
-      [event_id],
+      [event_id, req.user.user_id],
     );
 
     if (result.rowCount === 0) {
@@ -1189,7 +1358,6 @@ const deleteEvent = async (req, res) => {
     });
   } catch (error) {
     console.error("Error al eliminar el evento:", error);
-
     return res.status(500).json({
       message: "Error interno al eliminar el evento.",
     });
@@ -1202,14 +1370,12 @@ const createEventRecurrence = async (req, res) => {
     const { event_id } = req.params;
     const { recurrence_type, interval_value, end_date } = req.body;
 
-    // Validar el ID del evento
     if (!/^\d+$/.test(event_id)) {
       return res.status(400).json({
         message: "El ID del evento no es válido.",
       });
     }
 
-    // Validar el tipo de recurrencia
     const allowedTypes = ["daily", "weekly", "monthly", "yearly"];
 
     if (!allowedTypes.includes(recurrence_type)) {
@@ -1218,7 +1384,6 @@ const createEventRecurrence = async (req, res) => {
       });
     }
 
-    // Validar el intervalo
     const interval = Number(interval_value ?? 1);
 
     if (!Number.isInteger(interval) || interval <= 0) {
@@ -1227,17 +1392,18 @@ const createEventRecurrence = async (req, res) => {
       });
     }
 
-    // Validar la fecha de finalización
     if (end_date && !/^\d{4}-\d{2}-\d{2}$/.test(end_date)) {
       return res.status(400).json({
         message: "La fecha de finalización debe tener el formato YYYY-MM-DD.",
       });
     }
 
-    // Comprobar que el evento existe
     const eventResult = await pool.query(
-      "SELECT id FROM events WHERE id = $1;",
-      [event_id],
+      `SELECT e.id
+       FROM events e
+       INNER JOIN pets p ON e.pet_id = p.id
+       WHERE e.id = $1 AND p.owner_user_id = $2;`,
+      [event_id, req.user.user_id],
     );
 
     if (eventResult.rowCount === 0) {
@@ -1246,7 +1412,6 @@ const createEventRecurrence = async (req, res) => {
       });
     }
 
-    // Registrar la recurrencia
     const result = await pool.query(
       `INSERT INTO event_recurrences (
         event_id, recurrence_type, interval_value, end_date
@@ -1281,14 +1446,12 @@ const updateEventRecurrence = async (req, res) => {
     const { event_id } = req.params;
     const { recurrence_type, interval_value, end_date } = req.body;
 
-    // Validar el ID del evento
     if (!/^\d+$/.test(event_id)) {
       return res.status(400).json({
         message: "El ID del evento no es válido.",
       });
     }
 
-    // Validar el tipo de recurrencia
     const allowedTypes = ["daily", "weekly", "monthly", "yearly"];
 
     if (!allowedTypes.includes(recurrence_type)) {
@@ -1297,7 +1460,6 @@ const updateEventRecurrence = async (req, res) => {
       });
     }
 
-    // Validar el intervalo
     const interval = Number(interval_value ?? 1);
 
     if (!Number.isInteger(interval) || interval <= 0) {
@@ -1306,14 +1468,12 @@ const updateEventRecurrence = async (req, res) => {
       });
     }
 
-    // Validar la fecha de finalización
     if (end_date && !/^\d{4}-\d{2}-\d{2}$/.test(end_date)) {
       return res.status(400).json({
         message: "La fecha de finalización debe tener el formato YYYY-MM-DD.",
       });
     }
 
-    // Actualizar la recurrencia del evento
     const result = await pool.query(
       `UPDATE event_recurrences
        SET recurrence_type = $1,
@@ -1321,8 +1481,15 @@ const updateEventRecurrence = async (req, res) => {
            end_date = $3,
            updated_at = CURRENT_TIMESTAMP
        WHERE event_id = $4
+         AND EXISTS (
+           SELECT 1
+           FROM events e
+           INNER JOIN pets p ON e.pet_id = p.id
+           WHERE e.id = event_recurrences.event_id
+             AND p.owner_user_id = $5
+         )
        RETURNING *;`,
-      [recurrence_type, interval, end_date || null, event_id],
+      [recurrence_type, interval, end_date || null, event_id, req.user.user_id],
     );
 
     if (result.rowCount === 0) {
@@ -1337,7 +1504,6 @@ const updateEventRecurrence = async (req, res) => {
     });
   } catch (error) {
     console.error("Error al actualizar la recurrencia:", error);
-
     return res.status(500).json({
       message: "Error interno al actualizar la recurrencia.",
     });
@@ -1349,21 +1515,24 @@ const cancelEvent = async (req, res) => {
   try {
     const { event_id } = req.params;
 
-    // Validar el ID del evento
     if (!/^\d+$/.test(event_id)) {
       return res.status(400).json({
         message: "El ID del evento no es válido.",
       });
     }
 
-    // Cambiar el estado del evento a cancelado
     const result = await pool.query(
       `UPDATE events
        SET status = 'cancelled',
            updated_at = CURRENT_TIMESTAMP
        WHERE id = $1
+         AND EXISTS (
+           SELECT 1 FROM pets p
+           WHERE p.id = events.pet_id
+             AND p.owner_user_id = $2
+         )
        RETURNING *;`,
-      [event_id],
+      [event_id, req.user.user_id],
     );
 
     if (result.rowCount === 0) {
@@ -1378,7 +1547,6 @@ const cancelEvent = async (req, res) => {
     });
   } catch (error) {
     console.error("Error al cancelar el evento:", error);
-
     return res.status(500).json({
       message: "Error interno al cancelar el evento.",
     });
@@ -1390,21 +1558,24 @@ const completeEvent = async (req, res) => {
   try {
     const { event_id } = req.params;
 
-    // Validar el ID del evento
     if (!/^\d+$/.test(event_id)) {
       return res.status(400).json({
         message: "El ID del evento no es válido.",
       });
     }
 
-    // Cambiar el estado del evento a completado
     const result = await pool.query(
       `UPDATE events
        SET status = 'completed',
            updated_at = CURRENT_TIMESTAMP
        WHERE id = $1
+         AND EXISTS (
+           SELECT 1 FROM pets p
+           WHERE p.id = events.pet_id
+             AND p.owner_user_id = $2
+         )
        RETURNING *;`,
-      [event_id],
+      [event_id, req.user.user_id],
     );
 
     if (result.rowCount === 0) {
@@ -1419,13 +1590,13 @@ const completeEvent = async (req, res) => {
     });
   } catch (error) {
     console.error("Error al completar el evento:", error);
-
     return res.status(500).json({
       message: "Error interno al completar el evento.",
     });
   }
 };
 
+// Exportar las funciones del controlador
 module.exports = {
   createPet,
   getPets,
@@ -1452,4 +1623,5 @@ module.exports = {
   updateEventRecurrence,
   cancelEvent,
   completeEvent,
+  deleteAllUserPets,
 };
